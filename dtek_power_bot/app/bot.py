@@ -197,6 +197,22 @@ async def get_fact(region: str, max_age: float = 60) -> dict:
     return fact
 
 
+_houses_cache: dict[tuple, tuple[float, dict]] = {}
+_houses_locks: dict[tuple, asyncio.Lock] = {}
+
+
+async def get_houses(region: str, city: str, street: str, max_age: float = 60) -> dict:
+    """Будинки вулиці з коротким кешем: розсилка «кінець робіт» не питає ДТЕК окремо для кожної підписки."""
+    key = (region, city or "", street)
+    async with _houses_locks.setdefault(key, asyncio.Lock()):
+        cached = _houses_cache.get(key)
+        if cached and time.monotonic() - cached[0] < max_age:
+            return cached[1]
+        houses = await dtek.site(region).get_houses(city, street)
+        _houses_cache[key] = (time.monotonic(), houses)
+        return houses
+
+
 # ---------- пошук адреси ----------
 _PREFIX = re.compile(r"^(м|с|смт|сел|селище|с ще|вул|вулиця|пров|провулок|просп|проспект|бульв|бульвар|пл|площа|шосе)\s+")
 _LAT2CYR = str.maketrans({"a": "а", "e": "е", "o": "о", "c": "с", "i": "і", "p": "р", "x": "х", "k": "к"})
@@ -593,7 +609,7 @@ async def current_outage_line(sub: dict, fact: dict | None = None) -> str:
     if not sub.get("house"):
         return ""
     try:
-        houses = await dtek.site(sub["region"]).get_houses(sub["city"], sub["street"])
+        houses = await get_houses(sub["region"], sub.get("city"), sub["street"])
     except DtekError:
         return ""
     h = houses.get(sub["house"]) or {}
@@ -1339,6 +1355,9 @@ async def _send(ctx, chat_id, sub: dict, text: str, kind: str) -> bool:
     return False
 
 
+SEND_TIMEOUT = 120  # одне повідомлення розсилки разом з графіком від ДТЕК
+
+
 async def fan_out(chats: dict, send) -> int:
     """Розсилка: адміністратори першими, далі пачками по 25 паралельно (ліміт Telegram ~30 повідомлень/с).
     chats — {chat_id: підписка або None}; send(chat_id, sub) надсилає одне повідомлення."""
@@ -1350,11 +1369,13 @@ async def fan_out(chats: dict, send) -> int:
         nonlocal sent
         sub = chats[cid]
         try:
-            await send(cid, sub)
+            await asyncio.wait_for(send(cid, sub), SEND_TIMEOUT)
             sent += 1
         except Forbidden:
             if sub is not None:
                 sub["paused"] = True
+        except asyncio.TimeoutError:
+            log.warning("не вдалося надіслати в %s: немає відповіді %d с", cid, SEND_TIMEOUT)
         except Exception as e:  # noqa: BLE001
             log.warning("не вдалося надіслати в %s: %s", cid, e)
 
@@ -1403,16 +1424,32 @@ async def broadcast_end(bot) -> int:
     return await fan_out(broadcast_chats(), send)
 
 
+_maint_lock = asyncio.Lock()
+_bg_tasks: set[asyncio.Task] = set()
+
+
+async def _maint_broadcast(bot, on: bool, why: str):
+    async with _maint_lock:  # розсилки «почали» / «завершили» — по черзі, у порядку перемикання
+        try:
+            n = await broadcast(bot, MAINT_TEXT) if on else await broadcast_end(bot)
+            log.info("технічні роботи %s (%s) — розіслано %d повідомлень", "увімкнено" if on else "вимкнено", why, n)
+        except Exception:  # noqa: BLE001
+            log.exception("розсилка про технічні роботи не вдалася")
+
+
 async def set_maint(bot, on: bool, why: str):
-    """Увімкнути/вимкнути «Технічні роботи»; при зміні — розіслати відповідний текст усім."""
+    """Увімкнути/вимкнути «Технічні роботи»; при зміні — розіслати відповідний текст усім.
+    Розсилка йде окремою задачею: перевірка перемикача кожні 3 с не чекає ДТЕК і Telegram."""
     maint["on"] = on
     if bool(stats.data.get("maint_on")) == on:
         return
     stats.data["maint_on"] = on
     stats.dirty = True
     stats.save()
-    n = await broadcast(bot, MAINT_TEXT) if on else await broadcast_end(bot)
-    log.info("технічні роботи %s (%s) — розіслано %d повідомлень", "увімкнено" if on else "вимкнено", why, n)
+    log.info("технічні роботи %s (%s) — починаю розсилку", "увімкнено" if on else "вимкнено", why)
+    task = asyncio.get_running_loop().create_task(_maint_broadcast(bot, on, why))
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
 
 
 async def live_options() -> dict | None:
@@ -1532,7 +1569,7 @@ async def check_emergency(ctx: ContextTypes.DEFAULT_TYPE, region: str):
         key = (sub.get("city") or "", sub["street"])
         if key not in houses_by_street:
             try:
-                houses_by_street[key] = await dtek.site(region).get_houses(*key)
+                houses_by_street[key] = await get_houses(region, *key, max_age=0)
             except DtekError as e:
                 log.warning("[%s] не вдалося перевірити аварійні роботи для %s: %s", region, key, e)
                 houses_by_street[key] = None
@@ -1616,7 +1653,9 @@ async def post_shutdown(app: Application):
 def main():
     if not TOKEN:
         raise SystemExit("Не вказано telegram_token у налаштуваннях add-on.")
-    app = Application.builder().token(TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
+    # concurrent_updates: повільна відповідь ДТЕК одній людині не зупиняє бота для всіх інших
+    app = (Application.builder().token(TOKEN).concurrent_updates(16)
+           .post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("now", cmd_now))
     app.add_handler(CommandHandler("stop", cmd_stop))

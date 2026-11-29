@@ -31,6 +31,9 @@ REGIONS = {
 PAGE_MAX_AGE = 30 * 60
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
+# Межа на одну спробу запиту разом із можливим перезавантаженням сторінки (goto 90 с + очікування 90 с + запит).
+# Без неї завислий Chromium тримав замок регіону вічно, і з ним зависали перевірки, /now і розсилки.
+ATTEMPT_TIMEOUT = 240
 NO_ANIMATIONS_CSS = "*, *::before, *::after { animation: none !important; transition: none !important; }"
 
 
@@ -39,10 +42,10 @@ class DtekError(Exception):
 
 
 class DtekSite:
-    def __init__(self, key: str, ctx: BrowserContext):
+    def __init__(self, key: str, owner: "Dtek"):
         self.key = key
         self.base = REGIONS[key]["url"]
-        self.ctx = ctx
+        self.owner = owner
         self.page: Page | None = None
         self.loaded_at = 0.0
         self.lock = asyncio.Lock()
@@ -52,11 +55,21 @@ class DtekSite:
         self.csrf = ""
         self.blank = False
 
+    @property
+    def ctx(self) -> BrowserContext:
+        return self.owner.ctx
+
+    def reset(self):
+        """Після перезапуску браузера стара сторінка недійсна."""
+        self.page = None
+        self.loaded_at = 0.0
+        self.blank = False
+
     async def _load(self):
         if self.page:
             try:
-                await self.page.close()
-            except Exception:
+                await asyncio.wait_for(self.page.close(), 10)
+            except Exception:  # noqa: BLE001
                 pass
         self.page = await self.ctx.new_page()
         url = self.base + "/ua/shutdowns"
@@ -91,23 +104,34 @@ class DtekSite:
         if not self.page or self.page.is_closed() or time.monotonic() - self.loaded_at > PAGE_MAX_AGE:
             await self._load()
 
+    async def _attempt(self, params: list[tuple[str, str]]) -> dict:
+        await self._ensure()
+        data = await self._request(params)
+        if not self.blank:
+            # cookie антибота й CSRF уже є — відкрита сторінка ДТЕК лише марно вантажить процесор
+            # (~50 % ядра навіть без анімацій), тож запити далі йдуть без неї, а сторінка — about:blank
+            try:
+                await self.page.goto("about:blank", timeout=15_000)
+                self.blank = True
+            except Exception as e:  # noqa: BLE001 — дані вже є, сторінку прибере наступне перезавантаження
+                log.warning("[%s] не вдалося закрити сторінку ДТЕК: %s", self.key, e)
+        return data
+
     async def _ajax(self, params: list[tuple[str, str]]) -> dict:
         async with self.lock:
             for attempt in (1, 2):
+                gen = await self.owner.alive()
                 try:
-                    await self._ensure()
-                    data = await self._request(params)
-                    if not self.blank:
-                        # cookie антибота й CSRF уже є — відкрита сторінка ДТЕК лише марно вантажить процесор
-                        # (~50 % ядра навіть без анімацій), тож запити далі йдуть без неї, а сторінка — about:blank
-                        await self.page.goto("about:blank")
-                        self.blank = True
-                    return data
+                    return await asyncio.wait_for(self._attempt(params), ATTEMPT_TIMEOUT)
                 except Exception as e:  # noqa: BLE001
-                    log.warning("[%s] запит не вдався (спроба %d): %s", self.key, attempt, e)
+                    hung = isinstance(e, asyncio.TimeoutError)
+                    log.warning("[%s] запит не вдався (спроба %d): %s", self.key, attempt,
+                                f"немає відповіді {ATTEMPT_TIMEOUT} с" if hung else e)
                     self.loaded_at = 0  # наступна спроба перезавантажить сторінку
+                    if hung or not self.owner.connected():
+                        await self.owner.restart(f"[{self.key}] браузер не відповідає", gen)
                     if attempt == 2:
-                        raise DtekError(str(e)) from e
+                        raise DtekError(f"немає відповіді {ATTEMPT_TIMEOUT} с" if hung else str(e)) from e
                     await asyncio.sleep(3)
 
     async def _request(self, params: list[tuple[str, str]]) -> dict:
@@ -137,7 +161,17 @@ class DtekSite:
 
     async def get_streets(self) -> dict[str, list[str]]:
         async with self.lock:
-            await self._ensure()
+            gen = await self.owner.alive()
+            if not self.page or self.page.is_closed() or time.monotonic() - self.loaded_at > PAGE_MAX_AGE:
+                try:
+                    await asyncio.wait_for(self._load(), ATTEMPT_TIMEOUT)
+                except Exception as e:  # noqa: BLE001
+                    self.loaded_at = 0
+                    if isinstance(e, asyncio.TimeoutError) or not self.owner.connected():
+                        await self.owner.restart(f"[{self.key}] браузер не відповідає", gen)
+                    if not self.streets:
+                        raise DtekError(str(e) or "немає відповіді") from e
+                    log.warning("[%s] сторінку не оновлено, беру збережені вулиці: %s", self.key, e)
         return self.streets
 
     async def get_houses(self, city: str, street: str) -> dict:
@@ -160,9 +194,15 @@ class Dtek:
         self.browser: Browser | None = None
         self.ctx: BrowserContext | None = None
         self.sites: dict[str, DtekSite] = {}
+        self._restart_lock = asyncio.Lock()
+        self.restarts = 0
+
+    def connected(self) -> bool:
+        return bool(self.browser and self.browser.is_connected())
 
     async def start(self):
-        self._pw = await async_playwright().start()
+        if not self._pw:
+            self._pw = await async_playwright().start()
         self.browser = await self._pw.chromium.launch(
             headless=True,
             args=["--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
@@ -178,9 +218,38 @@ class Dtek:
             else route.continue_(),
         )
 
+    async def alive(self) -> int:
+        """Перед запитом: якщо браузер упав — запустити. Повертає номер запуску (для restart)."""
+        if not self.connected():
+            await self.restart("браузер закрито", self.restarts)
+        return self.restarts
+
+    async def restart(self, why: str, seen: int | None = None):
+        """Завислий або впалий Chromium: закрити й запустити заново (сторінки всіх регіонів відкриються наново).
+        seen — номер запуску, з яким працював запит; якщо інший регіон уже перезапустив браузер, вдруге не треба."""
+        async with self._restart_lock:
+            if seen is not None and seen != self.restarts and self.connected():
+                return
+            log.warning("перезапускаю браузер: %s", why)
+            old = self.browser
+            self.browser = self.ctx = None
+            for site in self.sites.values():
+                site.reset()
+            if old:
+                try:
+                    await asyncio.wait_for(old.close(), 15)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                await asyncio.wait_for(self.start(), 60)
+            except Exception as e:  # noqa: BLE001 — наступний запит спробує ще раз
+                log.error("браузер не запустився: %s", e)
+                self.browser = self.ctx = None
+            self.restarts += 1
+
     def site(self, key: str) -> DtekSite:
         if key not in self.sites:
-            self.sites[key] = DtekSite(key, self.ctx)
+            self.sites[key] = DtekSite(key, self)
         return self.sites[key]
 
     async def stop(self):
