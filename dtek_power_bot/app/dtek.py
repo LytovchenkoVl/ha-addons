@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import signal
 import time
 
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
@@ -34,6 +36,9 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 # Межа на одну спробу запиту разом із можливим перезавантаженням сторінки (goto 90 с + очікування 90 с + запит).
 # Без неї завислий Chromium тримав замок регіону вічно, і з ним зависали перевірки, /now і розсилки.
 ATTEMPT_TIMEOUT = 240
+# Chromium за довгу роботу поступово роздувається (до ~1 ГБ за добу на сервері з 4 ГБ RAM — своп 100 %, HA зависав),
+# тож раз на стільки секунд браузер перезапускається повністю, коли жоден інший регіон не робить запит.
+BROWSER_MAX_AGE = 3 * 60 * 60
 NO_ANIMATIONS_CSS = "*, *::before, *::after { animation: none !important; transition: none !important; }"
 
 
@@ -203,6 +208,7 @@ class Dtek:
         self.sites: dict[str, DtekSite] = {}
         self._restart_lock = asyncio.Lock()
         self.restarts = 0
+        self.started_at = 0.0
 
     def connected(self) -> bool:
         return bool(self.browser and self.browser.is_connected())
@@ -224,11 +230,17 @@ class Dtek:
             lambda route: route.abort() if route.request.resource_type in ("image", "font", "media")
             else route.continue_(),
         )
+        self.started_at = time.monotonic()
 
     async def alive(self) -> int:
         """Перед запитом: якщо браузер упав — запустити. Повертає номер запуску (для restart)."""
         if not self.connected():
             await self.restart("браузер закрито", self.restarts)
+        elif (time.monotonic() - self.started_at > BROWSER_MAX_AGE
+              and sum(s.lock.locked() for s in self.sites.values()) <= 1):
+            # викликається під замком свого регіону: «<= 1» — інші регіони зараз нічого не запитують
+            await self.restart(f"планово (працював понад {BROWSER_MAX_AGE // 3600} год, "
+                               f"Chromium займав {_chromium_rss_mb()} МБ)", self.restarts)
         return self.restarts
 
     async def restart(self, why: str, seen: int | None = None):
@@ -247,6 +259,10 @@ class Dtek:
                     await asyncio.wait_for(old.close(), 15)
                 except Exception:  # noqa: BLE001
                     pass
+            # якщо старий Chromium не закрився, його процеси лишаються й тримають пам'ять — добиваємо
+            killed = _kill_chromium()
+            if killed:
+                log.warning("примусово завершено %d процесів старого Chromium", killed)
             try:
                 await asyncio.wait_for(self.start(), 60)
             except Exception as e:  # noqa: BLE001 — наступний запит спробує ще раз
@@ -266,3 +282,45 @@ class Dtek:
         finally:
             if self._pw:
                 await self._pw.stop()
+
+
+def _chromium_pids() -> list[int]:
+    """Процеси Chromium у контейнері бота (інших браузерів тут немає)."""
+    pids = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit() or int(d) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{d}/cmdline", "rb") as f:
+                cmd = f.read().split(bytes(1), 1)[0]
+        except OSError:
+            continue
+        name = os.path.basename(cmd).lower()
+        if b"chrom" in name or b"headless_shell" in name:
+            pids.append(int(d))
+    return pids
+
+
+def _chromium_rss_mb() -> int:
+    total = 0
+    for pid in _chromium_pids():
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        total += int(line.split()[1])
+                        break
+        except OSError:
+            pass
+    return total // 1024
+
+
+def _kill_chromium() -> int:
+    n = 0
+    for pid in _chromium_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+            n += 1
+        except OSError:
+            pass
+    return n
