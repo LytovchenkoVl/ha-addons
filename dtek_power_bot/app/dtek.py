@@ -100,8 +100,15 @@ class DtekSite:
         self.loaded_at = time.monotonic()
         log.info("[%s] сторінка готова: %d населених пунктів", self.key, len(self.streets))
 
+    def stale(self) -> bool:
+        """Сторінку треба (пере)завантажити. loaded_at = 0 — «завантажити заново» окремою перевіркою:
+        time.monotonic() рахується від увімкнення сервера, і перші 30 хв після його перезавантаження
+        умова «monotonic − 0 > PAGE_MAX_AGE» не спрацьовувала — бот слав запити з порожнім CSRF і отримував HTTP 400."""
+        return (not self.page or self.page.is_closed() or not self.loaded_at
+                or time.monotonic() - self.loaded_at > PAGE_MAX_AGE)
+
     async def _ensure(self):
-        if not self.page or self.page.is_closed() or time.monotonic() - self.loaded_at > PAGE_MAX_AGE:
+        if self.stale():
             await self._load()
 
     async def _attempt(self, params: list[tuple[str, str]]) -> dict:
@@ -162,7 +169,7 @@ class DtekSite:
     async def get_streets(self) -> dict[str, list[str]]:
         async with self.lock:
             gen = await self.owner.alive()
-            if not self.page or self.page.is_closed() or time.monotonic() - self.loaded_at > PAGE_MAX_AGE:
+            if self.stale():
                 try:
                     await asyncio.wait_for(self._load(), ATTEMPT_TIMEOUT)
                 except Exception as e:  # noqa: BLE001

@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import logging.handlers
 import os
 import re
 import sys
@@ -14,9 +15,9 @@ from pathlib import Path
 
 import httpx
 from telegram import (BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, BotCommandScopeChat,
-                      InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update)
+                      InlineKeyboardButton, InlineKeyboardMarkup, InputFile, ReplyKeyboardMarkup, Update)
 from telegram.constants import ParseMode
-from telegram.error import Forbidden
+from telegram.error import BadRequest, Forbidden
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
@@ -33,6 +34,13 @@ log = logging.getLogger("bot")
 OPTIONS_FILE = Path("/data/options.json")
 DATA_DIR = Path("/data") if Path("/data").is_dir() else Path(__file__).parent / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+# Попередження й помилки — ще й у файл: його показує адмінам «🧾 Лог», і він переживає перезапуск
+ERROR_LOG = DATA_DIR / "errors.log"
+_err_handler = logging.handlers.RotatingFileHandler(ERROR_LOG, maxBytes=300_000, backupCount=1, encoding="utf-8")
+_err_handler.setLevel(logging.WARNING)
+_err_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+logging.getLogger().addHandler(_err_handler)
 
 opts = json.loads(OPTIONS_FILE.read_text()) if OPTIONS_FILE.exists() else {}
 TOKEN = opts.get("telegram_token") or os.environ.get("TELEGRAM_TOKEN", "")
@@ -370,9 +378,11 @@ BACK_BTN = ("⬅️ Назад", "back:")
 
 # ---------- клавіші внизу чату (замість кнопки «Меню» в особистих чатах) ----------
 KEY_NOW, KEY_ADDR, KEY_SETTINGS, KEY_HELP = "📊 Графік", "📍 Адреса", "⚙️ Налаштування", "❓ Допомога"
-KEY_STATS, KEY_USERS = "📈 Статистика", "👥 Люди"
+KEY_STATS, KEY_USERS, KEY_LOG = "📈 Статистика", "👥 Люди", "🧾 Лог"
 USER_KEYS = [[KEY_NOW, KEY_ADDR], [KEY_SETTINGS, KEY_HELP]]
-ADMIN_KEYS = USER_KEYS + [[KEY_STATS, KEY_USERS]]
+ADMIN_KEYS = USER_KEYS + [[KEY_STATS, KEY_USERS, KEY_LOG]]
+# стан клавіш адміністратора в stats.data["kb"]; при зміні набору клавіш — новий номер, і бот сам надішле нові клавіші
+ADMIN_KB = "admin2"
 
 
 def reply_keys(admin: bool) -> ReplyKeyboardMarkup:
@@ -489,19 +499,21 @@ async def ensure_keyboard(chat, user, force: bool = False):
     force — надіслати знову (клавіші могли зникнути: очищена історія, інший пристрій)."""
     if not chat or not user or getattr(chat, "type", "private") != "private":
         return
-    want = "admin" if is_admin(user.id, user.username) else "user"
-    have = stats.data["kb"].get(str(chat.id))
+    want = ADMIN_KB if is_admin(user.id, user.username) else "user"
+    have = stats.data["kb"].get(str(chat.id)) or ""
     if have == want and not force:
         return
     if force:
         text = "⌨️ Клавіші внизу повернуто."
-    elif want == "admin":
-        text = f"👑 Ви адміністратор бота — внизу є клавіші «{KEY_STATS}» і «{KEY_USERS}»."
-    elif have == "admin":
+    elif want == ADMIN_KB and have.startswith("admin"):
+        text = f"Додано клавішу «{KEY_LOG}» — останні помилки бота."
+    elif want == ADMIN_KB:
+        text = f"👑 Ви адміністратор бота — внизу є клавіші «{KEY_STATS}», «{KEY_USERS}» і «{KEY_LOG}»."
+    elif have.startswith("admin"):
         text = "Клавіші оновлено."
     else:
         text = "⌨️ Внизу — клавіші для швидкого доступу."
-    await chat.send_message(text, reply_markup=reply_keys(want == "admin"))
+    await chat.send_message(text, reply_markup=reply_keys(want == ADMIN_KB))
     stats.data["kb"][str(chat.id)] = want
     stats.dirty = True
     stats.save()
@@ -512,17 +524,22 @@ async def sync_admin_keyboards(bot):
     admins = admin_chat_ids()
     kb_state = stats.data["kb"]
     for cid in admins:
-        if kb_state.get(str(cid)) == "admin":
+        have = kb_state.get(str(cid)) or ""
+        if have == ADMIN_KB:
             continue
         try:
-            await bot.send_message(cid, f"👑 Вас додано до адміністраторів бота — внизу з'явилися клавіші "
-                                        f"«{KEY_STATS}» і «{KEY_USERS}».", reply_markup=reply_keys(True))
-            kb_state[str(cid)] = "admin"
+            if have.startswith("admin"):
+                await bot.send_message(cid, f"Додано клавішу «{KEY_LOG}» — останні помилки бота.",
+                                       reply_markup=reply_keys(True), disable_notification=True)
+            else:
+                await bot.send_message(cid, f"👑 Вас додано до адміністраторів бота — внизу з'явилися клавіші "
+                                            f"«{KEY_STATS}», «{KEY_USERS}» і «{KEY_LOG}».", reply_markup=reply_keys(True))
+            kb_state[str(cid)] = ADMIN_KB
             log.info("адміністратору %s надіслано клавіші", cid)
         except Exception as e:  # noqa: BLE001 — людина ще не писала боту: клавіші з'являться при першому повідомленні
             log.info("клавіші адміністратора для %s поки не надіслано: %s", cid, e)
     for cid, state in list(kb_state.items()):
-        if state == "admin" and int(cid) not in admins:
+        if state.startswith("admin") and int(cid) not in admins:
             try:
                 await bot.send_message(int(cid), "Клавіші оновлено.", reply_markup=reply_keys(False),
                                        disable_notification=True)
@@ -740,7 +757,13 @@ async def cmd_stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await allowed(update):
         return
-    await update.effective_chat.send_message(help_text(), parse_mode=ParseMode.HTML, reply_markup=kb([[BACK_BTN]]))
+    text = help_text()
+    user = update.effective_user
+    if user and is_admin(user.id, user.username):
+        text += ("\n\n<b>Для адміністраторів</b>\n"
+                 "/message — надіслати своє повідомлення всім (<code>/message all текст</code>) "
+                 "або одній людині (<code>/message @username текст</code>)")
+    await update.effective_chat.send_message(text, parse_mode=ParseMode.HTML, reply_markup=kb([[BACK_BTN]]))
 
 
 def _fmt_ago(ts: float) -> str:
@@ -916,6 +939,95 @@ def users_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     return pages[page], kb(rows)
 
 
+LOG_SHOW = 25
+_LOG_HEAD = re.compile(r"^(\d{4})-(\d\d)-(\d\d) (\d\d:\d\d):\d\d,\d+ (WARNING|ERROR|CRITICAL) ([\w.]+): ?(.*)$")
+LOG_KB = kb([[("🔄 Оновити", "adm:log"), ("📎 Повний файл", "adm:logfile")], [BACK_BTN]])
+
+
+def log_entries() -> list[tuple[str, str, str]]:
+    """Записи з errors.log (і попереднього файла): (час «дд.мм гг:хх», рівень, перший рядок повідомлення)."""
+    lines = []
+    for path in (ERROR_LOG.with_name(ERROR_LOG.name + ".1"), ERROR_LOG):
+        try:
+            lines += path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            pass
+    out, tail = [], []
+
+    def close():
+        # після трасування — сама помилка (останній рядок), без неї «No error handlers…» нічого не каже;
+        # решта («Call log» з cookie тощо) у короткий перегляд не йде — вона є в повному файлі
+        if out and any(t.startswith("Traceback") for t in tail):
+            last = next((t for t in reversed(tail) if t.strip()), "")
+            out[-1] = (*out[-1][:2], f"{out[-1][2]} → {last.strip()}")
+        tail.clear()
+
+    for line in lines:
+        m = _LOG_HEAD.match(line)
+        if m:
+            close()
+            _, mo, d, hm, level, name, msg = m.groups()
+            out.append((f"{d}.{mo} {hm}", level, f"{name}: {msg}"))
+        else:
+            tail.append(line)
+    close()
+    return out
+
+
+def log_view() -> str:
+    entries = log_entries()
+    if not entries:
+        return "🧾 <b>Лог</b>\n\nПомилок і попереджень немає."
+    # однакові помилки (відрізняються лише числами: час, спроба, ID) — одним рядком: скільки разів, коли вперше й востаннє
+    groups: dict[str, list] = {}
+    for when, level, msg in entries:
+        key = re.sub(r"\d+", "#", msg)
+        g = groups.get(key)
+        if g:
+            g[1], g[3], g[4] = when, g[3] + 1, msg
+            groups[key] = groups.pop(key)  # найсвіжіші — в кінці
+        else:
+            groups[key] = [when, when, level, 1, msg]
+    rows = []
+    for first, last, level, n, msg in list(groups.values())[-LOG_SHOW:]:
+        icon = "⚠️" if level == "WARNING" else "❌"
+        if len(msg) > 220:
+            msg = msg[:220] + "…"
+        if n == 1:
+            when = last
+        else:
+            when = f"{first} – {last[6:] if last[:5] == first[:5] else last} ×{n}"
+        rows.append(f"{icon} <b>{when}</b>\n{html.escape(msg)}")
+    text = (f"🧾 <b>Лог</b> — попередження й помилки, найсвіжіші внизу "
+            f"(записів: {len(entries)}, найстаріший — {entries[0][0]})\n\n")
+    while rows and len(text) + sum(len(r) + 2 for r in rows) > 3900:  # ліміт Telegram — 4096 символів
+        rows.pop(0)
+    return text + "\n\n".join(rows)
+
+
+async def send_log_file(chat):
+    data = b""
+    for path in (ERROR_LOG.with_name(ERROR_LOG.name + ".1"), ERROR_LOG):
+        if path.exists():
+            data += path.read_bytes()
+    if not data:
+        await chat.send_message("Файл журналу порожній.")
+        return
+    name = f"errors-{datetime.now(KYIV).strftime('%Y%m%d-%H%M')}.log"
+    await chat.send_document(InputFile(data[-1_500_000:], filename=name),
+                             caption="Попередження й помилки бота з повними подробицями.")
+
+
+async def cmd_log(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not is_admin(user.id, user.username):
+        if await allowed(update):
+            await update.effective_chat.send_message("Ця команда доступна лише адміністраторам бота.")
+        return
+    await allowed(update)
+    await update.effective_chat.send_message(log_view(), parse_mode=ParseMode.HTML, reply_markup=LOG_KB)
+
+
 async def cmd_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user or not is_admin(user.id, user.username):
@@ -930,7 +1042,7 @@ async def cmd_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_key(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Натискання клавіш унизу чату — те саме, що відповідні команди."""
     handler = {KEY_NOW: cmd_now, KEY_ADDR: cmd_start, KEY_SETTINGS: cmd_settings, KEY_HELP: cmd_help,
-               KEY_STATS: cmd_stats, KEY_USERS: cmd_users}.get((update.message.text or "").strip())
+               KEY_STATS: cmd_stats, KEY_USERS: cmd_users, KEY_LOG: cmd_log}.get((update.message.text or "").strip())
     if handler:
         await handler(update, ctx)
 
@@ -980,6 +1092,21 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         elif what == "users":
             text, markup = users_view(int(arg) if arg.lstrip("-").isdigit() else 0)
             await safe_edit(q, text, markup)
+        elif what == "log":
+            await safe_edit(q, log_view(), LOG_KB)
+        elif what == "logfile":
+            await send_log_file(update.effective_chat)
+        elif what == "msg":
+            body = ud.pop("message_all", None)
+            if arg != "yes":
+                await safe_edit(q, "Скасовано — нічого не надіслано." if body else "Нічого не надіслано.")
+            elif not body:
+                await safe_edit(q, "Це повідомлення вже надіслано або скасовано. Нове — /message all текст")
+            else:
+                await safe_edit(q, f"📤 Надсилаю {len(message_all_chats())} людям…")
+                task = asyncio.get_running_loop().create_task(_message_all(q, body, user.id))
+                _bg_tasks.add(task)
+                task.add_done_callback(_bg_tasks.discard)
         return
 
     if kind == "set":
@@ -1452,6 +1579,117 @@ async def set_maint(bot, on: bool, why: str):
     task.add_done_callback(_bg_tasks.discard)
 
 
+# ---------- своє повідомлення від адміністратора: /message ----------
+MESSAGE_HELP = (
+    "✉️ <b>Своє повідомлення від імені бота</b>\n\n"
+    "<code>/message all текст</code> — усім, хто користується ботом. Спершу покажу, як виглядатиме, "
+    "і попрошу підтвердити.\n"
+    "<code>/message @username текст</code> — одній людині.\n"
+    "<code>/message 123456789 текст</code> — за Telegram ID (видно в «👥 Люди»).\n\n"
+    "Текст може бути на кілька рядків; жирний, курсив і посилання збережуться. "
+    "Написати можна лише тому, хто хоч раз писав боту — такі правила Telegram."
+)
+ALL_WORDS = {"all", "всім", "усім"}
+# /message ціль текст — у text_html команда й ціль (all, @username, ID) лишаються звичайним текстом
+_MESSAGE_RE = re.compile(r"^\s*/\w+(?:@\w+)?[ \t]+(\S+)\s+(.+)$", re.S)
+
+
+def message_all_chats() -> dict:
+    """/message all: активні підписки, адміністратори і всі, хто писав боту, крім тих, хто заблокував бота."""
+    chats = broadcast_chats()
+    blocked = {s.get("user_id") for s in store.data.values() if s.get("paused")}
+    for key, u in stats.data["users"].items():
+        if not key.lstrip("-").isdigit():
+            continue
+        uid = int(key)
+        if uid not in chats and uid not in blocked and is_allowed(uid, u.get("username")):
+            chats[uid] = None
+    return chats
+
+
+def person_label(uid: int) -> str:
+    u = stats.data["users"].get(str(uid)) or {}
+    name = html.escape(u.get("name") or str(uid))
+    return name + (f" @{html.escape(u['username'])}" if u.get("username") else "")
+
+
+def find_person(target: str) -> int | None:
+    """@username або Telegram ID -> ID особистого чату з людиною."""
+    if target.lstrip("-").isdigit():
+        return int(target)
+    name = target.lstrip("@").lower()
+    for key, u in stats.data["users"].items():
+        if (u.get("username") or "").lower() == name and key.lstrip("-").isdigit():
+            return int(key)
+    for sub in store.data.values():
+        if (sub.get("username") or "").lower() == name and sub.get("user_id"):
+            return int(sub["user_id"])
+    return None
+
+
+async def cmd_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not is_admin(user.id, user.username):
+        if await allowed(update):
+            await update.effective_chat.send_message("Ця команда доступна лише адміністраторам бота.")
+        return
+    await allowed(update)
+    chat = update.effective_chat
+    m = _MESSAGE_RE.match(update.effective_message.text_html or "")
+    if not m or not m.group(2).strip():
+        await chat.send_message(MESSAGE_HELP, parse_mode=ParseMode.HTML)
+        return
+    target, body = m.group(1), m.group(2).strip()
+
+    if target.lower() in ALL_WORDS:
+        n = len(message_all_chats())
+        try:
+            await chat.send_message(body, parse_mode=ParseMode.HTML)  # так це побачать люди
+        except BadRequest as e:
+            await chat.send_message(f"⚠️ Telegram не приймає цей текст: {html.escape(str(e))}")
+            return
+        ctx.user_data["message_all"] = body
+        await chat.send_message(f"☝️ Так виглядатиме повідомлення. Надіслати його {n} людям?",
+                                reply_markup=kb([[("✅ Надіслати всім", "adm:msg:yes"), ("✖️ Скасувати", "adm:msg:no")]]))
+        return
+
+    cid = find_person(target)
+    if cid is None:
+        await chat.send_message(f"Не знайшов {html.escape(target)} серед тих, хто писав боту. "
+                                "Перевірте @username або вкажіть Telegram ID («👥 Люди»).", parse_mode=ParseMode.HTML)
+        return
+    who = person_label(cid)
+    try:
+        await ctx.bot.send_message(cid, body, parse_mode=ParseMode.HTML)
+    except Forbidden:
+        await chat.send_message(f"⚠️ {who} заблокував(ла) бота — повідомлення не доставлено.", parse_mode=ParseMode.HTML)
+        return
+    except BadRequest as e:
+        why = ("ця людина ще не писала боту" if "chat not found" in str(e).lower()
+               else html.escape(str(e)))
+        await chat.send_message(f"⚠️ Не вдалося надіслати {who}: {why}.", parse_mode=ParseMode.HTML)
+        return
+    log.info("повідомлення від адміністратора %s для %s", user.id, cid)
+    await chat.send_message(f"✅ Надіслано: {who}", parse_mode=ParseMode.HTML)
+
+
+async def _message_all(q, body: str, admin_id: int):
+    chats = message_all_chats()
+    try:
+        n = await fan_out(chats, lambda cid, sub: q.get_bot().send_message(cid, body, parse_mode=ParseMode.HTML))
+        log.info("повідомлення від адміністратора %s усім: надіслано %d з %d", admin_id, n, len(chats))
+        text = f"✅ Надіслано {n} з {len(chats)}."
+        if n < len(chats):
+            text += " Решта, найімовірніше, заблокували бота."
+    except Exception:  # noqa: BLE001
+        log.exception("розсилка повідомлення адміністратора не вдалася")
+        text = "⚠️ Розсилка перервалась через помилку — подробиці в журналі аддона."
+    try:
+        await q.edit_message_text(text)
+    except Exception:  # noqa: BLE001
+        await q.get_bot().send_message(admin_id, text)
+
+
 async def live_options() -> dict | None:
     """Поточні налаштування аддона від Supervisor — щойно збережені, без перезапуску бота."""
     if not SUPERVISOR_TOKEN:
@@ -1663,8 +1901,10 @@ def main():
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CommandHandler(["message", "msg"], cmd_message))
+    app.add_handler(CommandHandler("log", cmd_log))
     app.add_handler(CallbackQueryHandler(on_button))
-    app.add_handler(MessageHandler(filters.Text([KEY_NOW, KEY_ADDR, KEY_SETTINGS, KEY_HELP, KEY_STATS, KEY_USERS]),
+    app.add_handler(MessageHandler(filters.Text([KEY_NOW, KEY_ADDR, KEY_SETTINGS, KEY_HELP, KEY_STATS, KEY_USERS, KEY_LOG]),
                                    on_key))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
