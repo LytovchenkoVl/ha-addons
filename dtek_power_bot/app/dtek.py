@@ -7,9 +7,11 @@ AJAX-запити (/ua/ajax), що й сама сторінка: з її cookies
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
+import re
 import signal
 import time
 
@@ -44,6 +46,8 @@ BROWSER_MAX_AGE = 3 * 60 * 60
 REQUEST_GAP = 1.5
 # після HTTP 403 не повторювати одразу — антибот ще якийсь час відмовляє
 BLOCKED_PAUSE = 30
+# Оголошення у вікні на сторінці (#modal-attention), яке вважаємо оголошенням про екстрені відключення
+NOTICE_RE = re.compile(r"(екстрен|аварійн)\w*\s+відключен", re.I)
 NO_ANIMATIONS_CSS = "*, *::before, *::after { animation: none !important; transition: none !important; }"
 
 
@@ -65,6 +69,9 @@ class DtekSite:
         self.csrf = ""
         self.blank = False
         self.last_request = 0.0
+        # оголошення про екстрені відключення: текст ('' — немає) і коли перевірено (time.time(), 0 — ще ні)
+        self.notice = ""
+        self.notice_at = 0.0
 
     @property
     def ctx(self) -> BrowserContext:
@@ -111,12 +118,59 @@ class DtekSite:
             "() => (document.querySelector('meta[name=\"csrf-token\"]') || {}).content || ''")
         if not self.csrf:
             raise DtekError("на сторінці немає CSRF-токена")
+        self._set_notice(await self.page.evaluate(
+            "() => { const m = document.querySelector('#modal-attention'); return m ? m.textContent : ''; }"))
         if not info:
             log.info("[%s] на сторінці немає блоку графіків (екстрені відключення?), вулиці — зі збереженого списку",
                      self.key)
         self.blank = False
         self.loaded_at = time.monotonic()
         log.info("[%s] сторінка готова: %d населених пунктів", self.key, len(self.streets))
+
+    def _set_notice(self, text: str):
+        text = re.sub(r"\s+", " ", text or "").strip()
+        text = re.sub(r"^Шановні клієнти!\s*", "", text)
+        self.notice = text if NOTICE_RE.search(text) else ""
+        self.notice_at = time.time()
+
+    async def get_notice(self) -> str:
+        """Оголошення про екстрені відключення з вікна на сторінці ('' — немає). Сторінка не відкривається в браузері:
+        HTML береться HTTP-клієнтом браузера з cookie антибота (як запити /ua/ajax)."""
+        async with self.lock:
+            gen = await self.owner.alive()
+            try:
+                await asyncio.wait_for(self._fetch_notice(), ATTEMPT_TIMEOUT)
+            except Exception as e:  # noqa: BLE001
+                self.loaded_at = 0
+                if isinstance(e, asyncio.TimeoutError) or not self.owner.connected():
+                    await self.owner.restart(f"[{self.key}] браузер не відповідає", gen)
+                raise DtekError(str(e) or "немає відповіді") from e
+        return self.notice
+
+    async def _fetch_notice(self):
+        if self.stale():
+            await self._load()  # заодно прочитає й оголошення
+            return
+        wait = self.last_request + REQUEST_GAP - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self.last_request = time.monotonic()
+        r = await self.ctx.request.get(self.base + "/ua/shutdowns", timeout=60_000,
+                                       headers={"Referer": self.base + "/ua"})
+        if r.status != 200:
+            raise DtekError(f"HTTP {r.status}")
+        page = await r.text()
+        if 'name="csrf-token"' not in page:
+            raise DtekError("антибот віддав іншу сторінку")
+        i = page.find('id="modal-attention"')
+        chunk = ""
+        if i >= 0:
+            chunk = page[i:i + 20000]
+            ends = [e for e in (chunk.find("modal__footerDecor"), chunk.find("<section")) if e > 0]
+            chunk = re.sub(r"<[^>]*$", "", chunk[:min(ends)] if ends else chunk)
+            chunk = re.sub(r"<(script|style|svg)\b.*?</\1>", " ", chunk, flags=re.S | re.I)
+            chunk = html.unescape(re.sub(r"<[^>]+>", " ", chunk.split(">", 1)[-1]))
+        self._set_notice(chunk)
 
     def _set_streets(self, streets):
         if isinstance(streets, list):

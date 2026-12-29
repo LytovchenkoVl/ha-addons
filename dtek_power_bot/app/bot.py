@@ -654,6 +654,8 @@ async def schedule_text(sub: dict, header: str = "⚡️ <b>Графік від�
     if fact is None:
         fact = await get_fact(sub["region"])
     extra = await current_outage_line(sub, fact)
+    if notice_on(sub["region"]):
+        header += "\n🚨 <b>Екстрені відключення</b> — за словами ДТЕК, графіки зараз не діють"
     return format_schedule(fact, sub["groups"], sub.get("label", ""), dtek.site(sub["region"]).names,
                            header=header, extra=extra)
 
@@ -1465,6 +1467,7 @@ async def poll(ctx: ContextTypes.DEFAULT_TYPE):
                     continue
             sub["sig"], sub["update"] = new, fact.get("update")
         await check_emergency(ctx, region)
+        await check_notice(ctx, region)
     store.save()
     stats.save()
 
@@ -1850,6 +1853,58 @@ async def check_emergency(ctx: ContextTypes.DEFAULT_TYPE, region: str):
         if text:
             log.info("[%s] аварійні роботи за адресою чату %s: %s -> %s", region, chat_id, old, new)
             await _send(ctx, chat_id, sub, text, "emergency")
+
+
+NOTICE_EVERY = 10 * 60  # як часто перевіряти оголошення про екстрені відключення на сайті регіону
+# перше спостереження в регіоні (ще немає збереженого стану): True — розіслати, якщо оголошення вже є
+NOTICE_ANNOUNCE_FIRST = False
+
+
+def notice_on(region: str) -> bool:
+    return bool((stats.data.get("notice") or {}).get(region, {}).get("text"))
+
+
+async def check_notice(ctx: ContextTypes.DEFAULT_TYPE, region: str):
+    """Оголошення ДТЕК про екстрені відключення на весь регіон: з'явилось, змінилось, зникло — пишемо підписникам."""
+    site = dtek.site(region)
+    if time.time() - site.notice_at > NOTICE_EVERY:
+        try:
+            await site.get_notice()
+        except DtekError as e:
+            log.warning("[%s] не вдалося перевірити оголошення ДТЕК: %s", region, e)
+            return
+    states = stats.data.setdefault("notice", {})
+    old = states.get(region)
+    new = site.notice
+    # announced=False — оголошення запам'ятали без розсилки (перша перевірка); NOTICE_ANNOUNCE_FIRST розішле його
+    if old is not None and (old.get("text") or "") == new and (old.get("announced", True) or not NOTICE_ANNOUNCE_FIRST):
+        return
+    first = old is None or not old.get("announced", True)
+    states[region] = {"text": new, "since": time.time(), "announced": True}
+    stats.dirty = True
+    name = REGIONS[region]["name"]
+    if first and not (new and NOTICE_ANNOUNCE_FIRST):
+        states[region]["announced"] = False
+        log.info("[%s] оголошення ДТЕК (перша перевірка, без розсилки): %s", region, new or "немає")
+        return
+    old_text = "" if first else (old.get("text") or "")
+    if new and not old_text:
+        text = f"🚨 <b>{html.escape(name)}: екстрені відключення</b>\n{html.escape(new)}\n<i>Оголошення на сайті ДТЕК.</i>"
+    elif new:
+        text = f"🔄 <b>{html.escape(name)}: ДТЕК змінив оголошення</b>\n{html.escape(new)}"
+    else:
+        text = (f"✅ <b>{html.escape(name)}: ДТЕК зняв оголошення про екстрені відключення</b>\n"
+                "Графіки відключень знову мають діяти. Актуальний графік — кнопка «🔄 Оновити».")
+    chats = {int(c): s for c, s in store.data.items()
+             if s["region"] == region and not s.get("paused") and prefs(s)["emergency"]
+             and is_allowed(s.get("user_id"), s.get("username"))}
+    log.info("[%s] оголошення ДТЕК змінилось, розсилаю %d підпискам: %s", region, len(chats), new or "знято")
+
+    async def send(cid, sub):
+        await ctx.bot.send_message(cid, text, parse_mode=ParseMode.HTML, reply_markup=REFRESH_KB)
+        stats.sent(kind="notice")
+    n = await fan_out(chats, send)
+    log.info("[%s] оголошення ДТЕК надіслано: %d", region, n)
 
 
 async def post_init(app: Application):
