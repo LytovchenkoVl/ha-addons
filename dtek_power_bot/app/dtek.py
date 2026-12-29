@@ -217,7 +217,7 @@ class DtekSite:
             self.names = preset["sch_names"]
         return fact
 
-    async def get_streets(self) -> dict[str, list[str]]:
+    async def get_streets(self, required: bool = True) -> dict[str, list[str]]:
         async with self.lock:
             gen = await self.owner.alive()
             if self.stale():
@@ -227,16 +227,17 @@ class DtekSite:
                     self.loaded_at = 0
                     if isinstance(e, asyncio.TimeoutError) or not self.owner.connected():
                         await self.owner.restart(f"[{self.key}] браузер не відповідає", gen)
-                    if not self.streets:
+                    if not self.streets and required:
                         raise DtekError(str(e) or "немає відповіді") from e
                     log.warning("[%s] сторінку не оновлено, беру збережені вулиці: %s", self.key, e)
-        if not self.streets:
+        if not self.streets and required:
             raise DtekError("сайт ДТЕК зараз не показує список вулиць")
         return self.streets
 
     async def get_houses(self, city: str, street: str) -> dict:
         """Будинки вулиці: {номер: {sub_type_reason: [черги], sub_type, start_date, end_date, ...}}."""
-        await self.get_streets()  # сторінка має бути завантажена, щоб знати, чи є на сайті поле «населений пункт»
+        # вулиці тут не потрібні (has_cities відомий і без них), тож порожній список не заважає
+        await self.get_streets(required=False)  # сторінка має бути завантажена, щоб знати, чи є на сайті поле «населений пункт»
         fields = ([("city", city)] if self.has_cities else []) + [("street", street), ("updateFact", "01.01.2000 00:00")]
         params = [("method", "getHomeNum")]
         for i, (n, v) in enumerate(fields):
