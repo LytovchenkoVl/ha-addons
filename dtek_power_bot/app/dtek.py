@@ -39,6 +39,11 @@ ATTEMPT_TIMEOUT = 240
 # Chromium за довгу роботу поступово роздувається (до ~1 ГБ за добу на сервері з 4 ГБ RAM — своп 100 %, HA зависав),
 # тож раз на стільки секунд браузер перезапускається повністю, коли жоден інший регіон не робить запит.
 BROWSER_MAX_AGE = 3 * 60 * 60
+# Пауза між запитами до одного сайту: пачка з ~20 запитів за кілька секунд (аварійні роботи для всіх адрес)
+# отримувала від антибота HTTP 403, після чого й сторінка не відкривалась
+REQUEST_GAP = 1.5
+# після HTTP 403 не повторювати одразу — антибот ще якийсь час відмовляє
+BLOCKED_PAUSE = 30
 NO_ANIMATIONS_CSS = "*, *::before, *::after { animation: none !important; transition: none !important; }"
 
 
@@ -59,6 +64,7 @@ class DtekSite:
         self.names: dict[str, str] = {}
         self.csrf = ""
         self.blank = False
+        self.last_request = 0.0
 
     @property
     def ctx(self) -> BrowserContext:
@@ -190,10 +196,14 @@ class DtekSite:
                         await self.owner.restart(f"[{self.key}] браузер не відповідає", gen)
                     if attempt == 2:
                         raise DtekError(f"немає відповіді {ATTEMPT_TIMEOUT} с" if hung else str(e)) from e
-                    await asyncio.sleep(3)
+                    await asyncio.sleep(BLOCKED_PAUSE if "HTTP 403" in str(e) else 3)
 
     async def _request(self, params: list[tuple[str, str]]) -> dict:
         """Той самий POST /ua/ajax, що робить сторінка, але через HTTP-клієнт браузера (cookie контексту)."""
+        wait = self.last_request + REQUEST_GAP - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self.last_request = time.monotonic()
         r = await self.ctx.request.post(
             self.base + "/ua/ajax", form=dict(params), timeout=30_000,
             headers={"X-Requested-With": "XMLHttpRequest", "X-CSRF-Token": self.csrf,
