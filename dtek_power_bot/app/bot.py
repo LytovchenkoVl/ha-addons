@@ -78,7 +78,7 @@ MAINT_TEXT = _maint_opt("maintenance_text") or MAINT_DEFAULT
 MAINT_END_TEXT = _maint_opt("maintenance_end_text") or MAINT_END_DEFAULT
 maint = {"on": False}
 
-dtek = Dtek()
+dtek = Dtek(DATA_DIR)
 
 
 # ---------- підписки ----------

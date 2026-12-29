@@ -55,7 +55,7 @@ class DtekSite:
         self.loaded_at = 0.0
         self.lock = asyncio.Lock()
         self.streets: dict[str, list[str]] = {}
-        self.has_cities = True
+        self.has_cities = key != "kem"
         self.names: dict[str, str] = {}
         self.csrf = ""
         self.blank = False
@@ -80,17 +80,39 @@ class DtekSite:
         url = self.base + "/ua/shutdowns"
         log.info("[%s] відкриваю %s", self.key, url)
         await self.page.goto(url, wait_until="domcontentloaded", timeout=90_000)
-        # антибот-перевірка може кілька секунд перенаправляти — чекаємо, поки з'явиться розклад
+        # антибот-перевірка може кілька секунд перенаправляти — чекаємо справжню сторінку (з CSRF-токеном).
+        # Чекати DisconSchedule не можна: під час екстрених відключень (29.12.2026) ДТЕК прибирає зі сторінки
+        # блок графіків разом із DisconSchedule, а /ua/ajax працює далі — бот щоразу впирався в 90 с.
         await self.page.wait_for_function(
-            "() => typeof DisconSchedule !== 'undefined' && DisconSchedule.fact && DisconSchedule.streets",
+            "() => !!document.querySelector('meta[name=\"csrf-token\"]') && document.readyState !== 'loading'",
             timeout=90_000,
         )
         # сторінка має нескінченні CSS-анімації: headless Chromium малює їх безперервно (~70 % CPU на сервері)
         await self.page.add_style_tag(content=NO_ANIMATIONS_CSS)
         info = await self.page.evaluate(
-            "() => ({streets: DisconSchedule.streets, names: (DisconSchedule.preset||{}).sch_names || {}})"
+            "() => typeof DisconSchedule === 'undefined' ? null :"
+            " ({streets: DisconSchedule.streets, names: (DisconSchedule.preset||{}).sch_names || {}})"
         )
-        streets = info.get("streets") or {}
+        streets = (info or {}).get("streets") or {}
+        if streets:
+            self._set_streets(streets)
+            self._save_streets()
+        elif not self.streets:
+            self._read_streets()
+        if info and info.get("names"):
+            self.names = info["names"]
+        self.csrf = await self.page.evaluate(
+            "() => (document.querySelector('meta[name=\"csrf-token\"]') || {}).content || ''")
+        if not self.csrf:
+            raise DtekError("на сторінці немає CSRF-токена")
+        if not info:
+            log.info("[%s] на сторінці немає блоку графіків (екстрені відключення?), вулиці — зі збереженого списку",
+                     self.key)
+        self.blank = False
+        self.loaded_at = time.monotonic()
+        log.info("[%s] сторінка готова: %d населених пунктів", self.key, len(self.streets))
+
+    def _set_streets(self, streets):
         if isinstance(streets, list):
             # Київ: замість {населений пункт: [вулиці]} сайт віддає просто [вулиці]
             self.has_cities = False
@@ -98,12 +120,36 @@ class DtekSite:
         else:
             self.has_cities = True
             self.streets = streets
-        self.names = info.get("names") or {}
-        self.csrf = await self.page.evaluate(
-            "() => (document.querySelector('meta[name=\"csrf-token\"]') || {}).content || ''")
-        self.blank = False
-        self.loaded_at = time.monotonic()
-        log.info("[%s] сторінка готова: %d населених пунктів", self.key, len(self.streets))
+
+    def _cache_file(self):
+        return os.path.join(self.owner.cache_dir, f"streets_{self.key}.json") if self.owner.cache_dir else None
+
+    def _save_streets(self):
+        """Список вулиць зберігається на диск: коли ДТЕК прибирає блок графіків зі сторінки, беремо його звідси."""
+        path = self._cache_file()
+        if not path:
+            return
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"has_cities": self.has_cities, "streets": self.streets, "names": self.names},
+                          f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError as e:
+            log.warning("[%s] не вдалося зберегти список вулиць: %s", self.key, e)
+
+    def _read_streets(self):
+        path = self._cache_file()
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            self.has_cities = d.get("has_cities", self.key != "kem")
+            self.streets = d.get("streets") or {}
+            self.names = self.names or d.get("names") or {}
+        except (OSError, ValueError) as e:
+            log.warning("[%s] не вдалося прочитати збережений список вулиць: %s", self.key, e)
 
     def stale(self) -> bool:
         """Сторінку треба (пере)завантажити. loaded_at = 0 — «завантажити заново» окремою перевіркою:
@@ -184,6 +230,8 @@ class DtekSite:
                     if not self.streets:
                         raise DtekError(str(e) or "немає відповіді") from e
                     log.warning("[%s] сторінку не оновлено, беру збережені вулиці: %s", self.key, e)
+        if not self.streets:
+            raise DtekError("сайт ДТЕК зараз не показує список вулиць")
         return self.streets
 
     async def get_houses(self, city: str, street: str) -> dict:
@@ -201,7 +249,8 @@ class DtekSite:
 class Dtek:
     """Один браузер на всі регіони, по сторінці на регіон (відкривається, лише коли потрібна)."""
 
-    def __init__(self):
+    def __init__(self, cache_dir=None):
+        self.cache_dir = str(cache_dir) if cache_dir else None
         self._pw = None
         self.browser: Browser | None = None
         self.ctx: BrowserContext | None = None
