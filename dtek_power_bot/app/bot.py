@@ -1855,7 +1855,7 @@ async def check_emergency(ctx: ContextTypes.DEFAULT_TYPE, region: str):
             await _send(ctx, chat_id, sub, text, "emergency")
 
 
-NOTICE_EVERY = 10 * 60  # як часто перевіряти оголошення про екстрені відключення на сайті регіону
+NOTICE_EVERY = 90  # оголошення перевіряється при кожному опитуванні (poll раз на 2 хв; на прохання користувача)
 # перше спостереження в регіоні (ще немає збереженого стану): True — розіслати, якщо оголошення вже є
 NOTICE_ANNOUNCE_FIRST = False
 
